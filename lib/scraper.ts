@@ -56,10 +56,28 @@ async function extractProductsFromPage(url: string, isPromotional: boolean = fal
     const products: Product[] = [];
     const seenProducts = new Set<string>();
 
-    // Method 1: Extract from product cards/items
-    $('[class*="product"], article, [data-product], [class*="item"], [class*="card"]').each((index, element) => {
-      const $el = $(element);
-      extractProductFromElement($el, $, products, seenProducts, isPromotional, url);
+    // Method 1: Extract from product cards/items (comprehensive selectors)
+    const productSelectors = [
+      '[class*="product"]',
+      'article',
+      '[data-product]',
+      '[data-product-id]',
+      '[class*="item"]',
+      '[class*="card"]',
+      '[class*="grid-item"]',
+      '[class*="product-card"]',
+      '[class*="product-item"]',
+      '[class*="product-tile"]',
+      '[class*="product-box"]',
+      '[class*="shop-item"]',
+      '[class*="catalog-item"]',
+    ];
+    
+    productSelectors.forEach(selector => {
+      $(selector).each((index, element) => {
+        const $el = $(element);
+        extractProductFromElement($el, $, products, seenProducts, isPromotional, url);
+      });
     });
 
     // Method 2: Extract from links to product pages
@@ -135,27 +153,107 @@ async function extractProductsFromPage(url: string, isPromotional: boolean = fal
   }
 }
 
-// Helper function to extract product from an element
+// Helper function to extract product from an element (enhanced)
 function extractProductFromElement($el: cheerio.Cheerio<any>, $: cheerio.CheerioAPI, products: Product[], seenProducts: Set<string>, isPromotional: boolean, pageUrl: string) {
-  const name = $el.find('h1, h2, h3, h4, [class*="name"], [class*="title"], [class*="product-name"]').first().text().trim();
+  // Try multiple selectors for product name
+  const nameSelectors = [
+    'h1', 'h2', 'h3', 'h4', 'h5',
+    '[class*="name"]',
+    '[class*="title"]',
+    '[class*="product-name"]',
+    '[class*="product-title"]',
+    '[data-name]',
+    '[data-product-name]',
+    '.name', '.title',
+  ];
+  
+  let name = '';
+  for (const selector of nameSelectors) {
+    name = $el.find(selector).first().text().trim();
+    if (name && name.length > 3) break;
+  }
+  
+  // If still no name, try getting from link text
+  if (!name || name.length < 3) {
+    const link = $el.find('a').first();
+    name = link.text().trim() || link.attr('title') || link.attr('aria-label') || '';
+  }
+  
   if (!name || name.length < 3 || seenProducts.has(name.toLowerCase())) return;
 
-  const priceText = $el.find('[class*="price"], .price, [data-price], [class*="cost"]').first().text();
+  // Try multiple selectors for price
+  const priceSelectors = [
+    '[class*="price"]',
+    '.price',
+    '[data-price]',
+    '[class*="cost"]',
+    '[class*="amount"]',
+    '[class*="pricing"]',
+    '[itemprop="price"]',
+  ];
+  
+  let priceText = '';
+  for (const selector of priceSelectors) {
+    priceText = $el.find(selector).first().text();
+    if (priceText && priceText.includes('£')) break;
+  }
+  
+  // Also check parent elements
+  if (!priceText || !priceText.includes('£')) {
+    priceText = $el.closest('[class*="product"], article, div, section, [class*="card"]').find('[class*="price"], .price, [data-price]').first().text();
+  }
+  
   const priceMatch = priceText.match(/£[\d,]+\.?\d*/g);
   const price = priceMatch ? priceMatch[0] : 'Check website for current price';
   const originalPrice = priceMatch && priceMatch.length > 1 ? priceMatch[1] : undefined;
 
+  // Get product URL
   const link = $el.find('a').first().attr('href');
-  const productUrl = link?.startsWith('http') ? link : `${GTECH_BASE_URL}${link || ''}`;
+  let productUrl = link?.startsWith('http') ? link : `${GTECH_BASE_URL}${link || ''}`;
+  
+  // If no link found, try data attributes
+  if (!link || link === '#') {
+    productUrl = $el.attr('data-url') || $el.attr('data-href') || $el.attr('href') || GTECH_BASE_URL;
+    if (!productUrl.startsWith('http')) {
+      productUrl = `${GTECH_BASE_URL}${productUrl}`;
+    }
+  }
 
-  const category = $el.closest('[class*="category"], section, [class*="section"]').find('h1, h2, h3').first().text().trim() || 
-                   (isPromotional ? 'Promotions' : 'General');
+  // Extract category from URL or parent element
+  let category = '';
+  const urlMatch = productUrl.match(/\/products\/([^\/]+)/);
+  if (urlMatch) {
+    category = urlMatch[1].replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+  }
+  
+  if (!category) {
+    category = $el.closest('[class*="category"], section, [class*="section"], [class*="collection"]').find('h1, h2, h3, [class*="title"]').first().text().trim();
+  }
+  
+  if (!category) {
+    category = isPromotional ? 'Promotions' : 'General';
+  }
+
+  // Extract description
+  const descSelectors = [
+    '[class*="description"]',
+    '[class*="summary"]',
+    '[class*="excerpt"]',
+    'p',
+    '[class*="detail"]',
+  ];
+  
+  let description = '';
+  for (const selector of descSelectors) {
+    description = $el.find(selector).first().text().trim();
+    if (description && description.length > 10) break;
+  }
 
   products.push({
     name,
     price,
     originalPrice,
-    description: $el.find('[class*="description"], p, [class*="summary"]').first().text().trim(),
+    description: description || '',
     category: category || (isPromotional ? 'Promotions' : 'General'),
     url: productUrl,
   });
@@ -226,22 +324,119 @@ export async function fetchGtechProducts(): Promise<ProductData> {
     // Check for sales first
     const salesInfo = await checkForSales();
 
-    // Pages to crawl
-    const pagesToCrawl = [
+    // Discover ALL product pages comprehensively
+    const discoveredPages = new Set<string>();
+    const pagesToCrawl: Array<{ url: string; isPromotional: boolean }> = [
       { url: GTECH_BASE_URL, isPromotional: salesInfo.hasSales },
       { url: `${GTECH_BASE_URL}/black-friday`, isPromotional: true },
       { url: `${GTECH_BASE_URL}/black-friday-deals`, isPromotional: true },
       { url: `${GTECH_BASE_URL}/sale`, isPromotional: true },
-      { url: `${GTECH_BASE_URL}/products`, isPromotional: false },
-      { url: `${GTECH_BASE_URL}/products/floorcare`, isPromotional: false },
-      { url: `${GTECH_BASE_URL}/products/power-tools`, isPromotional: false },
-      { url: `${GTECH_BASE_URL}/products/garden-tools`, isPromotional: false },
-      { url: `${GTECH_BASE_URL}/products/hair-care`, isPromotional: false },
     ];
 
-    // Crawl all pages in parallel
+    // Function to discover all product pages from a given page (arrow function to avoid block scope issue)
+    const discoverProductPages = async (baseUrl: string, maxDepth: number = 3): Promise<string[]> => {
+      const discovered = new Set<string>();
+      const toVisit = [baseUrl];
+      const visited = new Set<string>();
+      
+      for (let depth = 0; depth < maxDepth && toVisit.length > 0; depth++) {
+        const currentBatch = [...toVisit];
+        toVisit.length = 0;
+        
+        await Promise.all(currentBatch.map(async (url) => {
+          if (visited.has(url)) return;
+          visited.add(url);
+          
+          try {
+            const response = await axios.get(url, {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              },
+              timeout: 10000,
+            });
+            
+            const $ = cheerio.load(response.data);
+            
+            // Find ALL product-related links
+            $('a[href*="/product"], a[href*="/products"], a[href*="/shop"]').each((index, element) => {
+              const href = $(element).attr('href');
+              if (href && !href.includes('#') && !href.includes('javascript:') && !href.includes('mailto:')) {
+                const fullUrl = href.startsWith('http') ? href : `${GTECH_BASE_URL}${href}`;
+                
+                // Only add product pages, not individual product detail pages
+                if (fullUrl.includes('/products/') || fullUrl.includes('/product/') || fullUrl.includes('/shop')) {
+                  if (!discovered.has(fullUrl) && !visited.has(fullUrl)) {
+                    discovered.add(fullUrl);
+                    // If it's a category/subcategory page, add to visit queue
+                    if (fullUrl.match(/\/products\/[^\/]+$/) || fullUrl.match(/\/products\/[^\/]+\/[^\/]+$/)) {
+                      toVisit.push(fullUrl);
+                    }
+                  }
+                }
+              }
+            });
+            
+            // Find pagination links
+            $('a[href*="page="], a[href*="p="], [class*="pagination"] a, [class*="page"] a, [data-page]').each((index, element) => {
+              const href = $(element).attr('href');
+              if (href && (href.includes('/products/') || href.includes('/product/'))) {
+                const fullUrl = href.startsWith('http') ? href : `${GTECH_BASE_URL}${href}`;
+                if (!discovered.has(fullUrl) && !visited.has(fullUrl)) {
+                  discovered.add(fullUrl);
+                  toVisit.push(fullUrl);
+                }
+              }
+            });
+          } catch (error) {
+            console.error(`Error discovering pages from ${url}:`, error);
+          }
+        }));
+      }
+      
+      return Array.from(discovered);
+    }
+
+    // Discover all product pages from main products page
+    try {
+      console.log('🔍 Discovering all product pages...');
+      const productPages = await discoverProductPages(`${GTECH_BASE_URL}/products`, 3);
+      
+      productPages.forEach(url => {
+        if (!discoveredPages.has(url)) {
+          discoveredPages.add(url);
+          pagesToCrawl.push({ url, isPromotional: false });
+        }
+      });
+      
+      // Also try shop page if it exists
+      const shopPages = await discoverProductPages(`${GTECH_BASE_URL}/shop`, 3);
+      shopPages.forEach(url => {
+        if (!discoveredPages.has(url)) {
+          discoveredPages.add(url);
+          pagesToCrawl.push({ url, isPromotional: false });
+        }
+      });
+      
+      console.log(`✅ Discovered ${discoveredPages.size} product pages to crawl`);
+    } catch (error) {
+      console.error('Error discovering product pages:', error);
+      // Fallback to known pages
+      pagesToCrawl.push(
+        { url: `${GTECH_BASE_URL}/products`, isPromotional: false },
+        { url: `${GTECH_BASE_URL}/products/floorcare`, isPromotional: false },
+        { url: `${GTECH_BASE_URL}/products/power-tools`, isPromotional: false },
+        { url: `${GTECH_BASE_URL}/products/garden-tools`, isPromotional: false },
+        { url: `${GTECH_BASE_URL}/products/hair-care`, isPromotional: false },
+        { url: `${GTECH_BASE_URL}/shop`, isPromotional: false },
+      );
+    }
+
+    // Crawl all pages in parallel (limit to 50 pages to avoid timeout)
+    const pagesToCrawlLimited = pagesToCrawl.slice(0, 50);
+    console.log(`📦 Crawling ${pagesToCrawlLimited.length} pages to extract all products...`);
+    
     const pageResults = await Promise.all(
-      pagesToCrawl.map(page => extractProductsFromPage(page.url, page.isPromotional))
+      pagesToCrawlLimited.map(page => extractProductsFromPage(page.url, page.isPromotional))
     );
 
     // Combine all products

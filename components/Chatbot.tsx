@@ -9,6 +9,14 @@ interface Message {
   timestamp: Date;
 }
 
+const timeFormatter = new Intl.DateTimeFormat('en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: true,
+});
+
+const formatTime = (date: Date) => timeFormatter.format(date);
+
 export default function Chatbot() {
   const [messages, setMessages] = useState<Message[]>([
     {
@@ -112,10 +120,7 @@ export default function Chatbot() {
                 dangerouslySetInnerHTML={{ __html: message.content }}
               />
               <div className={styles.messageTime}>
-                {message.timestamp.toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
+                {formatTime(message.timestamp)}
               </div>
             </div>
           </div>
